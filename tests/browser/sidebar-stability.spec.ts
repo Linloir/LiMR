@@ -65,6 +65,52 @@ const watchMotionStarts = (page: Page) => page.locator('.limr-sidebar').evaluate
   return started;
 });
 
+async function exposedCardPoint(card: Locator) {
+  await card.evaluate(element => element.closest('.limr-sidebar-cluster')!.scrollIntoView({ block: 'center', behavior: 'instant' }));
+  await settled(card.page());
+  return card.evaluate(element => {
+    const box = element.getBoundingClientRect(), clip = element.closest('.limr-sidebar-cluster-list')!.getBoundingClientRect();
+    const rail = element.closest('.limr-sidebar')!.getBoundingClientRect();
+    const top = Math.max(box.top, clip.top, rail.top, 0), bottom = Math.min(box.bottom, clip.bottom, rail.bottom, innerHeight);
+    const x = box.left + 5, y = (top + bottom) / 2;
+    if (bottom <= top || document.elementFromPoint(x, y)?.closest('.limr-sidebar-card') !== element) {
+      throw new Error(`No exposed hit area for ${element.dataset.occurrence}`);
+    }
+    return { id: element.dataset.occurrence!, x, y, visibleFraction: (bottom - top) / box.height };
+  });
+}
+
+async function expandSidebarPin(page: Page, card: Locator) {
+  const point = await exposedCardPoint(card);
+  await page.mouse.click(point.x, point.y);
+  await expect(card).toHaveAttribute('data-expanded', 'true');
+  await page.mouse.move(2, 2); await settled(page);
+  return point.id;
+}
+
+const groupWindows = (page: Page) => page.locator('.limr-sidebar').evaluate(rail => {
+  const origin = rail.getBoundingClientRect().top;
+  return [...rail.querySelectorAll<HTMLElement>('.limr-sidebar-cluster')].map(group => {
+    const box = group.getBoundingClientRect(), content = group.querySelector('.limr-sidebar-cluster-items')!;
+    return { id: group.dataset.group!, top: box.top - origin, height: box.height, offset: -new DOMMatrixReadOnly(getComputedStyle(content).transform).m42,
+      interactive: [...group.querySelectorAll<HTMLElement>('.limr-sidebar-card:not([inert])')].map(card => card.dataset.occurrence!) };
+  });
+});
+
+async function expectPinnedReentry(page: Page, pin: string, point: Awaited<ReturnType<typeof exposedCardPoint>>) {
+  expect(point.id).not.toBe(pin);
+  const windows = (await groupWindows(page)).map(group => ({ ...group,
+    top: expect.closeTo(group.top, 0), height: expect.closeTo(group.height, 0), offset: expect.closeTo(group.offset, 0) }));
+  const starts = await watchMotionStarts(page);
+  for (let cycle = 0; cycle < 4; cycle++) {
+    await page.mouse.move(point.x, point.y); await expectHover(page, point.id);
+    expect(await groupWindows(page)).toEqual(windows);
+    await page.mouse.move(2, 2); await expectHover(page, null, null, pin);
+    expect(await groupWindows(page)).toEqual(windows);
+  }
+  expect(await starts.jsonValue()).not.toContain('data-returning');
+}
+
 async function handOffFoldedCard(page: Page) {
   const card = page.locator('.limr-sidebar-cluster[data-collapsible] .limr-sidebar-card').last();
   await expect(card).toHaveAttribute('inert');
@@ -202,6 +248,52 @@ for (const collapse of [false, true]) {
     }
   });
 }
+
+test('a folded CommonMark pin keeps every group steady through same-group and cross-group reentry', async ({ page }) => {
+  await load(page, readFileSync('playground/presets/notes.md', 'utf8'), true);
+  const commonmark = '.limr-sidebar-card[data-occurrence$="-319:commonmark"]';
+  const fold = page.locator('.limr-sidebar-cluster[data-collapsible]').filter({ has: page.locator(commonmark) });
+  const pin = await expandSidebarPin(page, fold.locator(commonmark));
+  for (const peer of [
+    page.locator('.limr-sidebar-card').first(),
+    fold.locator('.limr-sidebar-card:not([data-expanded]):not([inert])').last(),
+    page.locator('.limr-sidebar-cluster:not([data-collapsible]) .limr-sidebar-card[data-occurrence$=":hidden-note"]'),
+  ]) await expectPinnedReentry(page, pin, await exposedCardPoint(peer));
+});
+
+test('a folded scikit-learn pin keeps its visible peer interactive through rapid reentry', async ({ page }) => {
+  await load(page, readFileSync('playground/presets/scikit-learn-paper.md', 'utf8'), true);
+  const citations = '.limr-sidebar-card:is([data-occurrence$=":sk-6"],[data-occurrence$=":sk-1"]):not([inert])';
+  const pin = await expandSidebarPin(page, page.locator('.limr-sidebar-cluster[data-collapsible]').locator(citations).first());
+  const fold = page.locator('.limr-sidebar-cluster[data-collapsible]').filter({ has: page.locator(`[data-occurrence="${pin}"]`) });
+  const peer = fold.locator('.limr-sidebar-card:not([inert]):not([data-expanded])').last();
+  await expectPinnedReentry(page, pin, await exposedCardPoint(peer));
+});
+
+test('a standalone hidden-note pin allows immediate reentry on lower full and partial folded cards', async ({ page }) => {
+  await load(page, readFileSync('playground/presets/notes.md', 'utf8'), true);
+  const pin = await expandSidebarPin(page, page.locator('.limr-sidebar-cluster:not([data-collapsible]) .limr-sidebar-card[data-occurrence$=":hidden-note"]'));
+  const fold = page.locator('.limr-sidebar-cluster[data-collapsible]').filter({ has: page.locator('.limr-sidebar-card:nth-child(3):not([inert])') }).first();
+  const exposed = fold.locator('.limr-sidebar-card:not([inert])');
+  const full = await exposedCardPoint(exposed.nth(-2));
+  expect(full.visibleFraction).toBeCloseTo(1, 2);
+  await expectPinnedReentry(page, pin, full);
+  const partial = await exposedCardPoint(exposed.last());
+  expect(partial.visibleFraction).toBeGreaterThan(.2);
+  expect(partial.visibleFraction).toBeLessThan(.8);
+  await expectPinnedReentry(page, pin, partial);
+
+  const drift = await fold.evaluate((group, id) => {
+    const partial = group.querySelector<HTMLElement>(`[data-occurrence="${id}"]`)!;
+    const before = partial.getBoundingClientRect().top;
+    for (const card of [...group.querySelectorAll<HTMLElement>('.limr-sidebar-card')].slice(0, 2)) {
+      card.style.minHeight = `${card.getBoundingClientRect().height + .375}px`;
+    }
+    return partial.getBoundingClientRect().top - before;
+  }, partial.id);
+  expect(drift).toBeCloseTo(.75, 2);
+  await expectPinnedReentry(page, pin, await exposedCardPoint(fold.locator(`[data-occurrence="${partial.id}"]`)));
+});
 
 test('a saved Playground note stays still when its active card is hovered again', async ({ page }) => {
   await page.setViewportSize({ width: 1881, height: 971 });

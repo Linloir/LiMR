@@ -153,6 +153,7 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
   const [pointerInRail, setPointerInRail] = useState(false);
   const [cardLock, setCardLock] = useState<CardLayoutLock | null>(null);
   const pinnedLock = useRef<CardLayoutLock | null>(null);
+  const currentTargets = useRef(new Map<string, Target>());
   const deferredPointer = useRef<{ x: number; y: number } | null>(null);
   const deferredRecovery = useRef(false);
   const [alignment, setAlignment] = useState<string | null>(null), aligned = useRef(alignment), pinned = useRef<string | null>(null);
@@ -177,9 +178,11 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
       const id = element.dataset.group!, box = element.getBoundingClientRect();
       return [id, { id, top: box.top - origin, height: box.height }];
     }));
-    const content = group.querySelector<HTMLElement>('.limr-sidebar-cluster-items')!;
-    const lock = { id, top: card.getBoundingClientRect().top - origin, group: group.dataset.group!,
-      offset: -new DOMMatrixReadOnly(getComputedStyle(content).transform).m42, boxes, scrollAdjustment: runtime.layoutScrollAdjustment.get() };
+    const groupId = group.dataset.group!, content = group.querySelector<HTMLElement>('.limr-sidebar-cluster-items')!;
+    const offset = -new DOMMatrixReadOnly(getComputedStyle(content).transform).m42, groupTop = boxes.get(groupId)?.top;
+    const planned = currentTargets.current.get(groupId)?.cards.find(item => item.id === id);
+    const top = planned && groupTop !== undefined ? groupTop + planned.top - offset : card.getBoundingClientRect().top - origin;
+    const lock = { id, top, group: groupId, offset, boxes, scrollAdjustment: runtime.layoutScrollAdjustment.get() };
     setCardLock(lock); return lock;
   }, [locked, runtime]);
   const hoverCard = useCallback((id: string, point?: { x: number; y: number }) => {
@@ -299,6 +302,7 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
   }, [runtime]);
   const { targets, focusGroup } = useMemo(() => {
     const targets = new Map<string, Target>();
+    const cap = Math.min(600, geometry.viewportHeight * .72, geometry.height);
     let focusGroup: string | undefined;
     const boxes = plans.map(plan => {
     let contentHeight = 0, selectedTop = 0, selectedHeight = 0;
@@ -311,7 +315,6 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
     contentHeight = Math.max(0, contentHeight - gap);
     const isFocused = plan.items.some(item => item.id === alignment);
     if (isFocused) focusGroup = plan.id;
-    const cap = Math.min(600, geometry.viewportHeight * .72, geometry.height);
     let height = plan.folded ? Math.min(contentHeight, Math.max(plan.height, isFocused ? Math.min(cap, selectedHeight + 24) : 0)) : Math.min(contentHeight, cap);
     if (plan.folded && !isFocused) height = foldWindowHeight(cardPositions, height, gap);
     let top = plan.anchorTop, offset = 0;
@@ -331,15 +334,22 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
     });
     let placement = boxes;
     if (locked) {
+      const activePin = interaction.active && interaction.activeSource === 'sidebar' && pinnedLock.current?.id === interaction.active ? pinnedLock.current : null;
+      let pinnedWindow: Target | undefined;
+      if (activePin && (!alignment || alignment === activePin.id || activePin.group !== locked.group)) {
+        const activeTarget = targets.get(activePin.group), activeCard = activeTarget?.cards.find(card => card.id === activePin.id);
+        if (activeTarget && activeCard) {
+          activeTarget.offset = activePin.offset;
+          activeTarget.height = Math.min(activeTarget.contentHeight, Math.max(activeTarget.height, Math.min(cap, activeCard.top - activeTarget.offset + activeCard.height)));
+          activeTarget.offset = Math.max(activeTarget.offset, activeCard.top + activeCard.height - activeTarget.height);
+          activeTarget.offset = Math.max(0, Math.min(activeTarget.contentHeight - activeTarget.height, activeTarget.offset));
+          pinnedWindow = activeTarget;
+        }
+      }
       const target = targets.get(locked.group), selected = target?.cards.find(card => card.id === locked.id);
       if (target && selected) {
-        focusGroup = locked.group;
-        target.offset = locked.offset;
-        if (interaction.active === locked.id) {
-          target.height = Math.min(target.contentHeight, Math.max(target.height, Math.min(600, geometry.viewportHeight * .72, geometry.height, selected.top - target.offset + selected.height)));
-          target.offset = Math.max(target.offset, selected.top + selected.height - target.height);
-        }
-        target.offset = Math.max(0, Math.min(target.contentHeight - target.height, target.offset));
+        focusGroup = interaction.active === locked.id ? locked.group : focusGroup ?? activePin?.group;
+        if (target !== pinnedWindow) target.offset = Math.max(0, Math.min(target.contentHeight - target.height, locked.offset));
         target.top = locked.top - selected.top + target.offset;
         placement = reflowSidebar(boxes.map(box => ({ ...box, height: targets.get(box.id)!.height })),
           { id: locked.group, top: target.top, boxes: locked.boxes }, gap);
@@ -348,7 +358,8 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
     const positions = fitSidebarBoxes(placement, gap, geometry.height, focusGroup);
     for (const [id, target] of targets) target.top = positions.get(id)!;
     return { targets, focusGroup };
-  }, [plans, sizes.actual, alignment, geometry.anchors, geometry.height, geometry.viewportHeight, gap, locked, interaction.active, markerOffset]);
+  }, [plans, sizes.actual, alignment, geometry.anchors, geometry.height, geometry.viewportHeight, gap, locked, interaction.active, interaction.activeSource, markerOffset]);
+  useIsomorphicLayoutEffect(() => { currentTargets.current = targets; }, [targets]);
   useSidebarMotion(rail, targets, membership, `${alignment ?? ''}:${interaction.active ?? ''}:${locked?.id ?? ''}`, geometry, gap, focusGroup,
     interaction.hoverSource === 'sidebar' ? 'locked' : !interaction.hovered || hoveringActiveMarker ? 'return' : 'align', resumePointer);
   const focusTarget = focused ? [...targets.values()].find(target => target.cards.some(card => card.id === focused)) : undefined;
