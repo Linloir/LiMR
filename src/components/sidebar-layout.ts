@@ -1,7 +1,27 @@
 export interface SidebarBox { id: string; top: number; height: number }
 export interface SidebarLayoutLock { id: string; top: number; boxes: ReadonlyMap<string, SidebarBox>; scrollAdjustment?: number }
 export interface SidebarPose { top: number; height: number; offset: number }
+export interface SidebarWindowContent {
+  cards: readonly SidebarBox[];
+  contentHeight: number;
+  strongBottomFade: boolean;
+  activeId?: string;
+}
 type SidebarPoses = ReadonlyMap<string, SidebarPose>;
+
+export function sidebarEdgeFades(pose: SidebarPose, content: SidebarWindowContent, clipTop: number, clipBottom: number) {
+  const start = Math.max(0, Math.min(pose.height, clipTop - pose.top));
+  const end = Math.max(start, Math.min(pose.height, clipBottom - pose.top));
+  const topEdge = pose.offset + start, bottomEdge = pose.offset + end;
+  const cutCardAt = (edge: number) => content.cards.find(card => card.top < edge - .5 && card.top + card.height > edge + .5);
+  const fadeTop = topEdge > 0 && (start >= .5 || cutCardAt(topEdge)) ? Math.min(24, topEdge) : 0;
+  const bottomOverflow = Math.max(0, content.contentHeight - bottomEdge);
+  const bottomClippedByViewport = pose.height - end >= .5;
+  const cut = !bottomClippedByViewport && bottomOverflow > 0 ? cutCardAt(bottomEdge) : undefined;
+  const bottomLimit = cut && content.strongBottomFade && cut.id !== content.activeId ? Math.max(24, cut.height * .5) : 24;
+  const fadeBottom = bottomClippedByViewport || cut ? Math.min(bottomLimit, bottomOverflow) : 0;
+  return { start, end, fadeTop, fadeBottom };
+}
 
 function poseChanged(origin: SidebarPose, target: SidebarPose) {
   return Math.abs(origin.top - target.top) >= .5 || Math.abs(origin.height - target.height) >= .5 || Math.abs(origin.offset - target.offset) >= .5;

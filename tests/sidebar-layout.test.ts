@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { reflowSidebar, sidebarMotionChanges } from '../src/components/sidebar-layout';
+import { reflowSidebar, sidebarEdgeFades, sidebarMotionChanges } from '../src/components/sidebar-layout';
 
 const boxes = new Map([
   ['a', { id: 'a', top: 100, height: 80 }],
@@ -68,4 +68,43 @@ test('virtual membership changes keep the running frame until a shared target ch
   expect(sidebarMotionChanges(origins, targets, 0, 200, previous)).toEqual({ anyMoved: true, visibleMoved: true, keepRunning: true });
   targets.get('fold')!.offset = .5;
   expect(sidebarMotionChanges(origins, targets, 0, 200, previous).keepRunning).toBe(false);
+});
+
+const foldedContent = {
+  cards: [{ id: 'first', top: 0, height: 116 }, { id: 'middle', top: 130, height: 188 }, { id: 'last', top: 332, height: 100 }],
+  contentHeight: 432,
+  strongBottomFade: true,
+};
+
+test('the bottom fade clears as the expanded card reaches the window edge or ends in a gap', () => {
+  const content = { ...foldedContent, activeId: 'middle' };
+  for (const height of [187.75, 188, 195, 202]) {
+    const pose = { top: 40, height, offset: 130 };
+    expect(sidebarEdgeFades(pose, content, 0, 500).fadeBottom).toBe(0);
+  }
+});
+
+test('a rail-aligned fold fades half the cut card, with a 24px limit for active cards and focused groups', () => {
+  const pose = { top: 400, height: 258, offset: 0 }, clipBottom = 658 - 1e-12;
+  for (const activeId of [undefined, 'first']) {
+    expect(sidebarEdgeFades(pose, { ...foldedContent, activeId }, 0, clipBottom).fadeBottom).toBe(94);
+  }
+  expect(sidebarEdgeFades(pose, { ...foldedContent, activeId: 'middle' }, 0, clipBottom).fadeBottom).toBe(24);
+  expect(sidebarEdgeFades(pose, { ...foldedContent, strongBottomFade: false }, 0, clipBottom).fadeBottom).toBe(24);
+  expect(sidebarEdgeFades({ ...pose, offset: 168 }, foldedContent, 0, 700).fadeBottom).toBe(6);
+});
+
+test('viewport edges fade even in card gaps and stop at the remaining overflow', () => {
+  const pose = { top: 20, height: 325.5, offset: 0 };
+  expect(sidebarEdgeFades(pose, foldedContent, 140, 345)).toEqual({ start: 120, end: 325, fadeTop: 24, fadeBottom: 24 });
+  expect(sidebarEdgeFades({ ...pose, height: 432 }, foldedContent, 26, 446)).toEqual({ start: 6, end: 426, fadeTop: 6, fadeBottom: 6 });
+});
+
+test('a marker inset fades the preceding card until the top edge reaches the gap or the selected card', () => {
+  const pose = { top: 40, height: 188, offset: 130 };
+  const content = { ...foldedContent, strongBottomFade: false, activeId: 'middle' };
+  expect(sidebarEdgeFades({ ...pose, offset: pose.offset - 24 }, content, 0, 500).fadeTop).toBe(24);
+  for (const offset of [116, 123, 130, 130.25]) {
+    expect(sidebarEdgeFades({ ...pose, offset }, content, 0, 500).fadeTop).toBe(0);
+  }
 });

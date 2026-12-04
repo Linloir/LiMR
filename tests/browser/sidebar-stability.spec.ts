@@ -270,6 +270,35 @@ test('a folded scikit-learn pin keeps its visible peer interactive through rapid
   await expectPinnedReentry(page, pin, await exposedCardPoint(peer));
 });
 
+test('expanding the partially visible scikit-learn bibliography card clears its bottom fade until collapse', async ({ page }) => {
+  await load(page, readFileSync('playground/presets/scikit-learn-paper.md', 'utf8'), true);
+  await page.evaluate(() => scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }));
+  const list = page.locator('.limr-sidebar-cluster[data-collapsible]').last().locator('.limr-sidebar-cluster-list');
+  const card = list.locator('[data-occurrence$=":sk-14"]'), next = list.locator('[data-occurrence$=":sk-15"]');
+  const heading = card.locator('.limr-sidebar-card-heading');
+  const expectPartialCard = async () => {
+    await expect(card).toBeInViewport({ ratio: .5 });
+    await expect(card).not.toBeInViewport({ ratio: .99 });
+    await expect(list).toHaveAttribute('data-overflow-bottom', '');
+    await expect.poll(() => list.evaluate(element => parseFloat(getComputedStyle(element).getPropertyValue('--limr-fade-bottom')))).toBeGreaterThan(24);
+  };
+
+  await expect(next).toHaveAttribute('inert');
+  await expectPartialCard();
+  await heading.click();
+  await expect(card).toHaveAttribute('data-expanded', 'true');
+  await settled(page);
+  await expect(card).toBeInViewport({ ratio: .99 });
+  await expect(next).toHaveAttribute('inert');
+  await expect(list).not.toHaveAttribute('data-overflow-bottom');
+  await expect(list).toHaveCSS('--limr-fade-bottom', '0px');
+
+  await heading.click();
+  await expect(card).not.toHaveAttribute('data-expanded');
+  await settled(page);
+  await expectPartialCard();
+});
+
 test('a standalone hidden-note pin allows immediate reentry on lower full and partial folded cards', async ({ page }) => {
   await load(page, readFileSync('playground/presets/notes.md', 'utf8'), true);
   const pin = await expandSidebarPin(page, page.locator('.limr-sidebar-cluster:not([data-collapsible]) .limr-sidebar-card[data-occurrence$=":hidden-note"]'));

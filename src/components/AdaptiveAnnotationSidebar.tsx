@@ -8,10 +8,10 @@ import { fitSidebarBoxes, foldWindowHeight, planSidebarCollapse, planSidebarColl
 import type { AnnotationSidebarProps } from './AnnotationSidebar';
 import { isOwnedImagePreview } from './image-preview-behavior';
 import { useSidebarDocumentAlignment } from './sidebar-document-alignment';
-import { adjustSidebarLock, reflowSidebar, sidebarMotionChanges, type SidebarBox, type SidebarPose } from './sidebar-layout';
+import { adjustSidebarLock, reflowSidebar, sidebarEdgeFades, sidebarMotionChanges, type SidebarBox, type SidebarPose, type SidebarWindowContent } from './sidebar-layout';
 
 interface Geometry { anchors: Map<string, number>; height: number; viewportHeight: number; clipTop: number; clipBottom: number }
-interface Target extends SidebarPose { contentHeight: number; bottomFade: number; cards: { id: string; top: number; height: number }[] }
+type Target = SidebarPose & SidebarWindowContent;
 interface CardLayoutLock { id: string; top: number; group: string; offset: number; boxes: ReadonlyMap<string, SidebarBox>; scrollAdjustment: number }
 const sameSizes = (a: Map<string, number>, b: Map<string, number>) => a.size === b.size && [...a].every(([id, value]) => Math.abs(value - (b.get(id) ?? -Infinity)) < .5);
 
@@ -37,17 +37,12 @@ function useSidebarMotion(rail: RefObject<HTMLElement | null>, targets: Map<stri
       if (!previous || previous.height !== pose.height) node.viewport.style.height = `${pose.height}px`;
       if (!previous || previous.offset !== pose.offset) node.content.style.transform = `translate3d(0,${-pose.offset}px,0)`;
       if (node.group.dataset.ready !== 'true') node.group.dataset.ready = 'true';
-      const start = Math.max(0, Math.min(pose.height, geometry.clipTop - pose.top)), end = Math.max(start, Math.min(pose.height, geometry.clipBottom - pose.top));
-      const topOverflow = Math.max(0, pose.offset + start), bottomOverflow = Math.max(0, target.contentHeight - pose.offset - end);
-      node.viewport.toggleAttribute('data-overflow-top', end > start && topOverflow > .5);
-      node.viewport.toggleAttribute('data-overflow-bottom', end > start && bottomOverflow > .5);
-      const set = (name: string, value: number) => { const css = `${value.toFixed(2)}px`; if (node.viewport.style.getPropertyValue(name) !== css) node.viewport.style.setProperty(name, css); };
+      const { start, end, fadeTop, fadeBottom } = sidebarEdgeFades(pose, target, geometry.clipTop, geometry.clipBottom);
+      node.viewport.toggleAttribute('data-overflow-top', end > start && fadeTop > .5);
+      node.viewport.toggleAttribute('data-overflow-bottom', end > start && fadeBottom > .5);
+      const set = (name: string, value: number) => { const css = value === 0 ? '0px' : `${value.toFixed(2)}px`; if (node.viewport.style.getPropertyValue(name) !== css) node.viewport.style.setProperty(name, css); };
       set('--limr-fade-start', start); set('--limr-fade-end', end);
-      // Masks belong to the clipping window, not the moving cards. When the
-      // tail comes into view, reduce the fade to the actual remaining overflow
-      // instead of dimming a fully revealed item until the animation ends.
-      set('--limr-fade-top', Math.min(24, topOverflow));
-      set('--limr-fade-bottom', Math.min(end === pose.height ? target.bottomFade : 24, bottomOverflow));
+      set('--limr-fade-top', fadeTop); set('--limr-fade-bottom', fadeBottom);
       for (const card of target.cards) {
         const element = node.cards.get(card.id); if (!element) continue;
         const folded = card.top >= pose.offset + pose.height - 1 || card.top + card.height <= pose.offset + 1;
@@ -306,8 +301,10 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
     let focusGroup: string | undefined;
     const boxes = plans.map(plan => {
     let contentHeight = 0, selectedTop = 0, selectedHeight = 0;
+    let activeId: string | undefined;
     const cardPositions = plan.items.map(item => {
       const height = sizes.actual.get(item.id) ?? item.height, top = contentHeight;
+      if (item.id === interaction.active) activeId = item.id;
       if (item.id === alignment) { selectedTop = top; selectedHeight = height; }
       contentHeight += height + gap;
       return { id: item.id, top, height };
@@ -327,9 +324,7 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
       offset = Math.max(0, Math.min(contentHeight - height, selectedTop - (anchor - desiredTop)));
       top = anchor - selectedTop + offset;
     }
-    const cutCard = cardPositions.find(card => card.top < height && card.top + card.height > height);
-    const bottomFade = plan.folded && !isFocused && cutCard ? Math.max(24, cutCard.height * .5) : 24;
-    targets.set(plan.id, { top, height, offset, contentHeight, bottomFade, cards: cardPositions });
+    targets.set(plan.id, { top, height, offset, contentHeight, strongBottomFade: plan.folded && !isFocused, activeId, cards: cardPositions });
     return { id: plan.id, anchorTop: top, height, weight: isFocused ? 10000 : 1 };
     });
     let placement = boxes;
