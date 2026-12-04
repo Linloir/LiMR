@@ -1,5 +1,9 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+
+const sharedReferenceNotes = (count: number) => '# Reading\n\nBefore ::%%limr%%{<#r}**shared reference**::%%limr%%{>#r} after.\n\n'
+  + Array.from({ length: count }, (_, index) => `:::limr-annotation{#n${index} ranges="r" type="footnote"}\nNote ${index}.\n:::`).join('\n\n')
+  + '\n\n' + 'Further reading. '.repeat(800);
 
 async function load(page: Page, source: string, collapse: boolean) {
   await page.setViewportSize({ width: 1800, height: 1000 });
@@ -27,6 +31,63 @@ const samplePositions = (page: Page, count = 50) => page.locator('.limr-sidebar'
   }
   return samples;
 }, count);
+
+const cardPoint = (card: Locator) => card.evaluate(element => {
+  const box = element.getBoundingClientRect();
+  return { id: element.dataset.occurrence!, x: box.left + 35, y: box.top + box.height / 2, top: box.top, bottom: box.bottom };
+});
+
+const restingPartialCard = (page: Page) => page.locator('.limr-sidebar-cluster[data-collapsible]').first().evaluate(group => {
+  const clip = group.querySelector('.limr-sidebar-cluster-list')!.getBoundingClientRect();
+  for (const card of group.querySelectorAll<HTMLElement>('.limr-sidebar-card:not([inert])')) {
+    const box = card.getBoundingClientRect();
+    if (box.top < clip.top - .5 || box.bottom <= clip.bottom + .5) continue;
+    const top = Math.max(0, box.top), bottom = Math.min(innerHeight, clip.bottom);
+    const x = box.left + 35, y = (top + bottom) / 2;
+    if (bottom - top > 4 && document.elementFromPoint(x, y)?.closest('.limr-sidebar-card') === card) return { id: card.dataset.occurrence!, x, y };
+  }
+  throw new Error('Expected an interactive card clipped by the bottom of the resting window');
+});
+
+async function expectHover(page: Page, id: string | null, source: 'sidebar' | 'marker' | null = id ? 'sidebar' : null, activeCard = id) {
+  await expect.poll(() => page.evaluate(() => {
+    const { hovered, hoverSource } = window.limrStreamRuntime!.interaction.get();
+    const activeCard = document.querySelector<HTMLElement>('.limr-sidebar-card[data-active="true"]');
+    return { hovered, source: hoverSource ?? null, activeCard: activeCard?.dataset.occurrence ?? null };
+  }), { timeout: 140, intervals: [10] }).toEqual({ hovered: id, source, activeCard });
+}
+
+const watchMotionStarts = (page: Page) => page.locator('.limr-sidebar').evaluateHandle(rail => {
+  const started: string[] = [];
+  new MutationObserver(records => {
+    for (const record of records) if (record.oldValue === null) started.push(record.attributeName!);
+  }).observe(rail, { attributes: true, attributeOldValue: true, attributeFilter: ['data-returning', 'data-moving'] });
+  return started;
+});
+
+async function handOffFoldedCard(page: Page) {
+  const card = page.locator('.limr-sidebar-cluster[data-collapsible] .limr-sidebar-card').last();
+  await expect(card).toHaveAttribute('inert');
+  const id = await card.getAttribute('data-occurrence');
+  await page.locator(`.limr-reader-content [data-limr-anchor="${id}"]`).hover();
+  await settled(page);
+  const point = await cardPoint(card);
+  await page.mouse.move(point.x, point.y);
+  await expectHover(page, point.id);
+  return point;
+}
+
+async function enterDuringFoldReturn(page: Page, point: { x: number; y: number }) {
+  const rail = page.locator('.limr-sidebar');
+  await handOffFoldedCard(page);
+  await rail.evaluate(element => element.style.setProperty('--limr-motion-slow', '900ms'));
+  await page.mouse.move(2, 2);
+  await expect(rail).toHaveAttribute('data-returning');
+  await page.mouse.move(point.x, point.y);
+  await expect(rail).toHaveAttribute('data-returning');
+  await settled(page);
+  await expectHover(page, null);
+}
 
 async function expectPinnedHoverStable(page: Page, id: string) {
   const card = page.locator(`.limr-sidebar-card[data-occurrence="${id}"]`);
@@ -69,6 +130,31 @@ async function expectPinnedHoverStable(page: Page, id: string) {
 }
 
 for (const collapse of [false, true]) {
+  test(`immediate repeated reentry keeps the card stationary and aligns the prose (folding ${collapse})`, async ({ page }) => {
+    await load(page, sharedReferenceNotes(10), collapse);
+    const card = page.locator('.limr-sidebar-card').nth(2), point = await cardPoint(card);
+    const before = await positions(page), scroll = await page.evaluate(() => scrollY);
+    const alignmentError = () => card.evaluate(element => {
+      const range = document.createRange(); range.selectNodeContents(document.querySelector('.limr-reader-content strong')!);
+      return Math.abs(range.getBoundingClientRect().top - element.getBoundingClientRect().top);
+    });
+    expect(await alignmentError()).toBeGreaterThan(1);
+    const starts = await watchMotionStarts(page);
+    await page.mouse.move(point.x, point.y);
+    await expectHover(page, point.id);
+    await expect.poll(alignmentError).toBeLessThan(1);
+    const [samples] = await Promise.all([samplePositions(page), (async () => {
+      for (let cycle = 0; cycle < 4; cycle++) {
+        await page.mouse.move(2, 2); await expectHover(page, null);
+        await page.mouse.move(point.x, point.y); await expectHover(page, point.id);
+        expect(await page.evaluate(() => scrollY)).toBe(scroll);
+      }
+    })()]);
+    await expect.poll(alignmentError).toBeLessThan(1);
+    expect(Math.max(...samples.flatMap(frame => frame.map((top, index) => Math.abs(top - before[index].top))))).toBeLessThan(1);
+    expect(await starts.jsonValue()).toEqual([]);
+  });
+
   test(`reentering a pinned card after another card preserves its pointer area and prose (folding ${collapse})`, async ({ page }) => {
     await load(page, readFileSync('playground/presets/notes.md', 'utf8'), collapse);
     const index = collapse ? 3 : 5, card = page.locator('.limr-sidebar-card').nth(index);
@@ -223,6 +309,73 @@ test('hover resumes on the fully visible card under the pointer after a folding 
   expect(Math.max(...(await positions(page)).map((card, index) => Math.abs(card.top - before[index].top)))).toBeLessThan(1);
 });
 
+test('a partially exposed resting card reactivates immediately on reentry', async ({ page }) => {
+  await load(page, sharedReferenceNotes(10), true);
+  const point = await restingPartialCard(page), starts = await watchMotionStarts(page);
+  await page.mouse.move(point.x, point.y); await expectHover(page, point.id);
+  await page.mouse.move(2, 2); await expectHover(page, null);
+  await page.mouse.move(point.x, point.y); await expectHover(page, point.id);
+  expect(await starts.jsonValue()).toEqual([]);
+});
+
+test('moving within a partially exposed card resumes hover after a real folding return', async ({ page }) => {
+  await load(page, sharedReferenceNotes(10), true);
+  const point = await restingPartialCard(page);
+  await enterDuringFoldReturn(page, point);
+  expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest<HTMLElement>('.limr-sidebar-card')?.dataset.occurrence, point)).toBe(point.id);
+  await page.mouse.move(point.x + 3, point.y);
+  await expectHover(page, point.id);
+});
+
+test('entering a gap during return preserves the rail lock when crossing between cards', async ({ page }) => {
+  await load(page, sharedReferenceNotes(10), true);
+  const rail = page.locator('.limr-sidebar'), cards = rail.locator('.limr-sidebar-card');
+  const first = await cardPoint(cards.nth(0)), second = await cardPoint(cards.nth(1));
+  const gap = { x: first.x, y: (first.bottom + second.top) / 2 };
+  await enterDuringFoldReturn(page, gap);
+  expect(await rail.evaluate((rail, { x, y }) => {
+    const hit = document.elementFromPoint(x, y);
+    return rail.contains(hit) && !hit?.closest('.limr-sidebar-card');
+  }, gap)).toBe(true);
+  const starts = await watchMotionStarts(page);
+  await page.mouse.move(first.x, first.y); await expectHover(page, first.id);
+  const offset = () => page.evaluate(() => window.limrStreamRuntime!.documentOffset.get());
+  const before = await offset();
+  await page.locator('.limr-reader-content strong').evaluate(element => {
+    element.closest('p')!.style.paddingBlockStart = '240px';
+    window.limrStreamRuntime!.requestLayout();
+  });
+  await expect.poll(offset).toBeLessThan(before - 200);
+  await page.mouse.move(gap.x, gap.y); await expectHover(page, null);
+  await page.mouse.move(second.x, second.y); await expectHover(page, second.id);
+  expect(await starts.jsonValue()).toEqual([]);
+});
+
+test('reentering a marker-revealed card within the handoff grace period restores hover immediately', async ({ page }) => {
+  await load(page, sharedReferenceNotes(10), true);
+  const point = await handOffFoldedCard(page), starts = await watchMotionStarts(page);
+  const crossing = await page.locator('.limr-sidebar').evaluateHandle(rail => {
+    const times: number[] = [];
+    for (const name of ['pointerleave', 'pointerenter']) rail.addEventListener(name, event => times.push(event.timeStamp), { once: true });
+    return times;
+  });
+  await page.mouse.move(2, 2);
+  await page.mouse.move(point.x, point.y);
+  await expectHover(page, point.id);
+  const [leave, enter] = await crossing.jsonValue();
+  expect(enter - leave).toBeLessThan(140);
+  expect(await starts.jsonValue()).toEqual([]);
+});
+
+test('blurring a card preserves hover owned by its prose marker', async ({ page }) => {
+  await load(page, sharedReferenceNotes(1), true);
+  const card = page.locator('.limr-sidebar-card'), id = (await card.getAttribute('data-occurrence'))!;
+  const heading = card.locator('.limr-sidebar-card-heading');
+  await heading.focus(); await expectHover(page, id);
+  await page.locator(`.limr-reader-content [data-limr-anchor="${id}"]`).hover(); await expectHover(page, id, 'marker');
+  await heading.blur(); await expectHover(page, id, 'marker');
+});
+
 test('reduced motion restores a folded pin without retaining the hover deferral', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await load(page, readFileSync('playground/presets/notes.md', 'utf8'), true);
@@ -238,9 +391,7 @@ test('reduced motion restores a folded pin without retaining the hover deferral'
 });
 
 for (const collapse of [false, true]) test(`a sidebar pin stays highlighted and stationary when entering prose markers (folding ${collapse})`, async ({ page }) => {
-  const source = '# Reading\n\nBefore ::%%limr%%{<#r}**shared reference**::%%limr%%{>#r} after.\n\n'
-    + Array.from({ length: 6 }, (_, i) => `:::limr-annotation{#n${i} ranges="r" type="footnote"}\nNote ${i}.\n:::`).join('\n\n')
-    + '\n\n' + 'Further reading. '.repeat(800);
+  const source = sharedReferenceNotes(6);
   await load(page, source, collapse);
   const card = page.locator('.limr-sidebar-card').nth(2), id = await card.getAttribute('data-occurrence');
   const marker = page.locator(`.limr-reader-content [data-limr-anchor="${id}"]`);
@@ -305,10 +456,7 @@ for (const collapse of [false, true]) test(`hover and activation preserve the ex
 });
 
 for (const collapse of [false, true]) test(`wheel retargets prose to successive cards without moving their layout (folding ${collapse})`, async ({ page }) => {
-  const source = '# Reading\n\nBefore ::%%limr%%{<#r}**shared reference**::%%limr%%{>#r} after.\n\n'
-    + Array.from({ length: 10 }, (_, i) => `:::limr-annotation{#n${i} ranges="r" type="footnote"}\nNote ${i}.\n:::`).join('\n\n')
-    + '\n\n' + 'Further reading. '.repeat(800);
-  await load(page, source, collapse);
+  await load(page, sharedReferenceNotes(10), collapse);
   const cards = page.locator('.limr-sidebar-card'), first = cards.first();
   const before = await positions(page), initialHeight = await page.evaluate(() => document.documentElement.scrollHeight);
   const box = (await first.boundingBox())!;

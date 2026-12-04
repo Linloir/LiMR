@@ -8,21 +8,21 @@ import { fitSidebarBoxes, foldWindowHeight, planSidebarCollapse, planSidebarColl
 import type { AnnotationSidebarProps } from './AnnotationSidebar';
 import { isOwnedImagePreview } from './image-preview-behavior';
 import { useSidebarDocumentAlignment } from './sidebar-document-alignment';
-import { adjustSidebarLock, reflowSidebar, type SidebarBox } from './sidebar-layout';
+import { adjustSidebarLock, reflowSidebar, sidebarMotionChanges, type SidebarBox, type SidebarPose } from './sidebar-layout';
 
 interface Geometry { anchors: Map<string, number>; height: number; viewportHeight: number; clipTop: number; clipBottom: number }
-interface Pose { top: number; height: number; offset: number }
-interface Target extends Pose { contentHeight: number; bottomFade: number; cards: { id: string; top: number; height: number }[] }
+interface Target extends SidebarPose { contentHeight: number; bottomFade: number; cards: { id: string; top: number; height: number }[] }
 interface CardLayoutLock { id: string; top: number; group: string; offset: number; boxes: ReadonlyMap<string, SidebarBox>; scrollAdjustment: number }
 const sameSizes = (a: Map<string, number>, b: Map<string, number>) => a.size === b.size && [...a].every(([id, value]) => Math.abs(value - (b.get(id) ?? -Infinity)) < .5);
 
 /** One clock for group placement, clipping and content translation. Geometry is
  * cached before the animation; frames only write transforms and clipping state,
  * with no scroll events, layout reads or React renders to feed back into hover. */
-function useSidebarMotion(rail: RefObject<HTMLElement | null>, targets: Map<string, Target>, membership: string, intent: string, geometry: Geometry, gap: number, focusGroup: string | undefined, mode: 'locked' | 'return' | 'align', onSettled: () => void) {
-  const latest = useRef({ targets, geometry, gap, focusGroup, onSettled }), previousIntent = useRef(intent), frame = useRef(0), current = useRef(new Map<string, Pose>());
+function useSidebarMotion(rail: RefObject<HTMLElement | null>, targets: Map<string, Target>, membership: string, intentKey: string, geometry: Geometry, gap: number, focusGroup: string | undefined, mode: 'locked' | 'return' | 'align', onSettled: () => void) {
+  const latest = useRef({ targets, geometry, gap, focusGroup, onSettled }), previousMotion = useRef({ intentKey, membership, mode, targets });
+  const frame = useRef(0), current = useRef(new Map<string, SidebarPose>());
   const nodes = useRef(new Map<string, { group: HTMLElement; viewport: HTMLElement; content: HTMLElement; cards: Map<string, HTMLElement> }>());
-  const write = useCallback((poses: Map<string, Pose>) => {
+  const write = useCallback((poses: Map<string, SidebarPose>) => {
     const { targets, geometry, gap, focusGroup } = latest.current;
     // A card may finish measuring during a reversal. Constrain the interpolated
     // boxes too, so that new heights cannot outrun a neighbor's current pose.
@@ -70,30 +70,37 @@ function useSidebarMotion(rail: RefObject<HTMLElement | null>, targets: Map<stri
   useIsomorphicLayoutEffect(() => {
     latest.current = { targets, geometry, gap, focusGroup, onSettled };
     const host = rail.current; if (!host) return;
+    const previous = previousMotion.current;
+    previousMotion.current = { intentKey, membership, mode, targets };
     if (mode === 'locked') {
       // Direct card hover/focus captures the displayed pose. Apply window-origin
       // corrections immediately rather than animating from the old coordinates.
-      previousIntent.current = intent; cancelAnimationFrame(frame.current); frame.current = 0;
+      cancelAnimationFrame(frame.current); frame.current = 0;
       delete host.dataset.moving; delete host.dataset.returning; write(targets); return;
     }
-    if (previousIntent.current === intent) {
+    const sameIntentKey = previous.intentKey === intentKey;
+    if (sameIntentKey && previous.membership === membership) {
       if (mode !== 'return' || !frame.current) delete host.dataset.returning;
       if (!frame.current) write(targets);
       return;
     }
+    const origins = current.current;
+    const runningTargets = frame.current && sameIntentKey && previous.mode === mode ? previous.targets : undefined;
+    const { anyMoved, visibleMoved, keepRunning } = sidebarMotionChanges(origins, targets, geometry.clipTop, geometry.clipBottom, runningTargets);
+    if (keepRunning) return;
+    cancelAnimationFrame(frame.current); frame.current = 0;
+    if (!anyMoved || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      delete host.dataset.moving; delete host.dataset.returning; write(targets); onSettled(); return;
+    }
     // Start guarding pointer entry only when the destination changes back.
     // Leaving a marker during its reveal still allows a handoff to its card.
-    host.toggleAttribute('data-returning', mode === 'return');
-    previousIntent.current = intent;
-    cancelAnimationFrame(frame.current); frame.current = 0;
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { delete host.dataset.moving; delete host.dataset.returning; write(targets); onSettled(); return; }
-    const origins = current.current;
+    host.toggleAttribute('data-returning', mode === 'return' && visibleMoved);
     const css = getComputedStyle(host).getPropertyValue('--limr-motion-slow').trim();
     const duration = Math.max(1, (parseFloat(css) || .46) * (css.endsWith('ms') ? 1 : 1000));
     const start = performance.now(); host.dataset.moving = 'true';
     const step = (now: number) => {
-      const progress = Math.min(1, (now - start) / duration), eased = 1 - (1 - progress) ** 4;
-      const poses = new Map<string, Pose>();
+      const progress = Math.max(0, Math.min(1, (now - start) / duration)), eased = 1 - (1 - progress) ** 4;
+      const poses = new Map<string, SidebarPose>();
       for (const [id, target] of latest.current.targets) {
         const origin = origins.get(id) ?? target;
         const height = origin.height + (target.height - origin.height) * eased;
@@ -105,7 +112,7 @@ function useSidebarMotion(rail: RefObject<HTMLElement | null>, targets: Map<stri
       else { frame.current = 0; delete host.dataset.moving; delete host.dataset.returning; latest.current.onSettled(); }
     };
     frame.current = requestAnimationFrame(step);
-  }, [targets, geometry, gap, focusGroup, intent, rail, write, mode, onSettled]);
+  }, [targets, geometry, gap, focusGroup, intentKey, membership, rail, write, mode, onSettled]);
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
 }
 
@@ -147,6 +154,7 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
   const [cardLock, setCardLock] = useState<CardLayoutLock | null>(null);
   const pinnedLock = useRef<CardLayoutLock | null>(null);
   const deferredPointer = useRef<{ x: number; y: number } | null>(null);
+  const deferredRecovery = useRef(false);
   const [alignment, setAlignment] = useState<string | null>(null), aligned = useRef(alignment), pinned = useRef<string | null>(null);
   aligned.current = alignment;
   const focused = interaction.hovered ?? interaction.active;
@@ -178,17 +186,21 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
     // Returning cards pass under a stationary pointer. Do not pin one of those
     // transient, possibly clipped poses; re-hit-test once the return finishes.
     if (point && rail.current?.hasAttribute('data-returning')) { deferredPointer.current = point; return; }
-    deferredPointer.current = null;
+    deferredPointer.current = null; deferredRecovery.current = false;
     lockCard(id); runtime.hover(id, 'sidebar');
   }, [lockCard, runtime]);
   const resumePointer = useCallback(() => {
     const point = deferredPointer.current; deferredPointer.current = null;
-    if (!point) return;
-    const card = window.document.elementFromPoint(point.x, point.y)?.closest<HTMLElement>('.limr-sidebar-card');
-    if (!card || !rail.current?.contains(card) || card.hasAttribute('inert')) return;
+    const host = rail.current;
+    if (!point || !host) return;
+    const hit = window.document.elementFromPoint(point.x, point.y);
+    if (!hit || !host.contains(hit)) return;
+    setPointerInRail(true);
+    const card = hit.closest<HTMLElement>('.limr-sidebar-card');
+    if (!card || !host.contains(card) || card.hasAttribute('inert')) return;
     const box = card.getBoundingClientRect(), clip = card.closest('.limr-sidebar-cluster-list')!.getBoundingClientRect();
-    if (box.top < clip.top - .5 || box.bottom > clip.bottom + .5) return;
-    setPointerInRail(true); hoverCard(card.dataset.occurrence!);
+    if (box.top < clip.top - .5 || box.bottom > clip.bottom + .5) { deferredRecovery.current = true; return; }
+    hoverCard(card.dataset.occurrence!);
   }, [hoverCard]);
   useIsomorphicLayoutEffect(() => {
     if (interaction.active && (interaction.activeSource === 'marker' || interaction.active === aligned.current)) pinned.current = interaction.active;
@@ -273,10 +285,11 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
       if (event.button !== 0 || !(event.target instanceof Element) || rail.current?.contains(event.target) || event.target.closest('.limr-selection-toolbar,.limr-overlay-positioner') || isOwnedImagePreview(event.target, rail.current)) return;
       const marker = event.target.closest<HTMLElement>('[data-limr-anchor]');
       if (marker && runtime.anchors.get(marker.dataset.limrAnchor!) === marker) return;
-      runtime.activate(null); setAlignment(null);
+      deferredRecovery.current = false; runtime.activate(null); setAlignment(null);
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
+      deferredRecovery.current = false;
       const active = runtime.interaction.get().active;
       if (active) { runtime.anchors.get(active)?.focus({ preventScroll: true }); runtime.activate(null); }
       setAlignment(null);
@@ -336,7 +349,7 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
     for (const [id, target] of targets) target.top = positions.get(id)!;
     return { targets, focusGroup };
   }, [plans, sizes.actual, alignment, geometry.anchors, geometry.height, geometry.viewportHeight, gap, locked, interaction.active, markerOffset]);
-  useSidebarMotion(rail, targets, membership, `${alignment ?? ''}:${interaction.active ?? ''}:${locked?.id ?? ''}:${membership}`, geometry, gap, focusGroup,
+  useSidebarMotion(rail, targets, membership, `${alignment ?? ''}:${interaction.active ?? ''}:${locked?.id ?? ''}`, geometry, gap, focusGroup,
     interaction.hoverSource === 'sidebar' ? 'locked' : !interaction.hovered || hoveringActiveMarker ? 'return' : 'align', resumePointer);
   const focusTarget = focused ? [...targets.values()].find(target => target.cards.some(card => card.id === focused)) : undefined;
   const focusCard = focusTarget?.cards.find(card => card.id === focused);
@@ -365,9 +378,14 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
     return <div key={id} ref={element => { if (element) cards.current.set(id, element); else cards.current.delete(id); }} className="limr-sidebar-card"
       data-occurrence={id} data-type={annotation?.type} data-default-card={!renderCard || undefined} data-citations={annotation?.type === 'citation' || undefined} data-active={focused === id || undefined} data-expanded={active || undefined} style={cardStyle}
       onPointerEnter={event => { if (event.pointerType !== 'touch') hoverCard(id, { x: event.clientX, y: event.clientY }); }}
+      onPointerMove={event => {
+        if (event.pointerType !== 'touch' && deferredRecovery.current && !rail.current?.hasAttribute('data-returning')) {
+          deferredRecovery.current = false; setPointerInRail(true); hoverCard(id);
+        }
+      }}
       onPointerLeave={() => { if (runtime.interaction.get().hovered === id && runtime.interaction.get().hoverSource === 'sidebar') runtime.hover(null); }}
       onFocus={event => { if (!event.currentTarget.contains(event.relatedTarget)) hoverCard(id); }}
-      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget) && runtime.interaction.get().hovered === id) runtime.hover(null); }}
+      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget) && runtime.interaction.get().hovered === id && runtime.interaction.get().hoverSource === 'sidebar') runtime.hover(null); }}
       onClick={event => { if ((!active || definition?.sidebar?.collapseOnContentClick) && !renderCard && !event.defaultPrevented && !(event.target as Element).closest('button,a,input,textarea,select,summary,[role="button"],[contenteditable],[data-limr-card-interactive]') && window.getSelection()?.isCollapsed !== false) activate(id); }}>
       {renderCard ? renderCard({ occurrence, active, activate: () => activate(id) }) : <SidebarCardBody occurrence={occurrence} annotation={annotation} annotations={annotationGroups.get(id)!}
         reference={referenceText(occurrence)} point={decorations.referenceRanges.get(id)?.start === decorations.referenceRanges.get(id)?.end} active={active}
@@ -385,7 +403,10 @@ export function AdaptiveAnnotationSidebar({ gap = 14, renderCard, className = ''
       else setPointerInRail(true);
     }}
     onPointerMove={event => { if (event.pointerType !== 'touch' && rail.current?.hasAttribute('data-returning')) deferredPointer.current = { x: event.clientX, y: event.clientY }; }}
-    onPointerLeave={() => { deferredPointer.current = null; setPointerInRail(false); }}>
+    onPointerLeave={() => {
+      deferredPointer.current = null; deferredRecovery.current = false; setPointerInRail(false);
+      if (runtime.interaction.get().hoverSource !== 'sidebar') setCardLock(null);
+    }}>
     {content}
   </aside>;
 }

@@ -1,5 +1,28 @@
 export interface SidebarBox { id: string; top: number; height: number }
 export interface SidebarLayoutLock { id: string; top: number; boxes: ReadonlyMap<string, SidebarBox>; scrollAdjustment?: number }
+export interface SidebarPose { top: number; height: number; offset: number }
+type SidebarPoses = ReadonlyMap<string, SidebarPose>;
+
+function poseChanged(origin: SidebarPose, target: SidebarPose) {
+  return Math.abs(origin.top - target.top) >= .5 || Math.abs(origin.height - target.height) >= .5 || Math.abs(origin.offset - target.offset) >= .5;
+}
+
+function poseVisible(pose: SidebarPose, clipTop: number, clipBottom: number) {
+  return clipBottom <= clipTop || (pose.top + pose.height > clipTop && pose.top < clipBottom);
+}
+
+export function sidebarMotionChanges(origins: SidebarPoses, targets: SidebarPoses, clipTop: number, clipBottom: number, runningTargets?: SidebarPoses) {
+  let anyMoved = false, visibleMoved = false, sameTargets = !!runningTargets;
+  for (const [id, target] of targets) {
+    const previous = runningTargets?.get(id);
+    if (previous && poseChanged(previous, target)) sameTargets = false;
+    const origin = origins.get(id);
+    if (!origin || !poseChanged(origin, target)) continue;
+    anyMoved = true;
+    if (poseVisible(origin, clipTop, clipBottom) || poseVisible(target, clipTop, clipBottom)) visibleMoved = true;
+  }
+  return { anyMoved, visibleMoved, keepRunning: anyMoved && sameTargets };
+}
 
 /** Virtual height corrections preserve source pixels by adjusting native
  * scroll. Preserve locked card pixels across that same coordinate change. */
